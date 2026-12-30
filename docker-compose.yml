@@ -5,8 +5,18 @@ services:
       context: .
       dockerfile: Dockerfile
     volumes:
-      - ${ANX_PATH:-${HOME}/Documents/Projects/ANX}:/app/ANX
-      - ${HOME}/.config/miko/anx_deploy_key:/run/anx_deploy_key:ro
+      # Both paths come from .env. Docker must not invent an empty folder when one is wrong.
+      - type: bind
+        source: ${ANX_PATH:?}
+        target: /app/ANX
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${ANX_KEY:?}
+        target: /run/anx_deploy_key
+        read_only: true
+        bind:
+          create_host_path: false
     environment:
       API_TOKEN: ${API_TOKEN}
       OWNER_ID: ${OWNER_ID}
