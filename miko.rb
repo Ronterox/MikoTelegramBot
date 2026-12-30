@@ -8,6 +8,7 @@ module Miko
   MODELS_DIR = ENV.fetch('ASR_MODELS', '/opt/tinyasr')
   LANGUAGES = ENV.fetch('ASR_LANGS', 'en,es')
   MESSAGE_LIMIT = 4000
+  OWN_FILES = %r{\A(\.miko/.+\.json|Miko Links\.md)\z}
   ATTRIBUTES = File.join(__dir__, 'notes.gitattributes')
 
   module_function
@@ -83,10 +84,25 @@ module Miko
 
     # Both sides only add lines to a day's chat, so on overlap git keeps both.
     unless system('git', '-c', "core.attributesFile=#{ATTRIBUTES}", 'pull', '--rebase', '--quiet', chdir: folder)
-      system('git', 'rebase', '--abort', chdir: folder, err: File::NULL)
-      return false
+      unless keep_own_files(folder)
+        system('git', 'rebase', '--abort', chdir: folder, err: File::NULL)
+        return false
+      end
     end
     system('git', 'push', '--quiet', chdir: folder)
+  end
+
+  # Finishes a rebase that only stopped at files Miko writes by itself: its version wins.
+  def keep_own_files(folder)
+    100.times do
+      clashes = Open3.capture2('git', 'diff', '--name-only', '--diff-filter=U', '-z', chdir: folder)[0].split("\0")
+      return false if clashes.empty? || !clashes.all? { |path| OWN_FILES.match?(path) }
+
+      system('git', 'checkout', '--quiet', '--theirs', '--', *clashes, chdir: folder)
+      system('git', 'add', '--', *clashes, chdir: folder)
+      return true if system({ 'GIT_EDITOR' => 'true' }, 'git', '-c', "core.attributesFile=#{ATTRIBUTES}", 'rebase', '--continue', chdir: folder, out: File::NULL)
+    end
+    false
   end
 
   def redact(text)

@@ -47,6 +47,27 @@ class MikoTest < Minitest::Test
     assert_equal "## master...origin/master [ahead 1, behind 1]\n", git(@notes, 'status', '-sb')
   end
 
+  def test_miko_wins_in_its_own_files_even_when_deleted_elsewhere
+    own = ['Miko Links.md', '.miko/links.json']
+    Dir.mkdir(File.join(@notes, '.miko'))
+    write = ->(dir, text) { own.each { |name| File.write(File.join(dir, name), text) } }
+    write.(@notes, "old\n")
+    assert Miko.sync(@notes, DAY)
+    laptop = File.join(@dir, 'laptop')
+    git(@dir, 'clone', '-q', @remote, laptop)
+    { 'edited' => -> { write.(laptop, "laptop\n") }, 'deleted' => -> { git(laptop, 'rm', '-q', *own) } }.each do |what, change|
+      change.call
+      git(laptop, 'commit', '-qam', what)
+      git(laptop, 'push', '-q')
+      write.(@notes, "miko #{what}\n")
+      Miko.save_note(@notes, what, DAY)
+      assert Miko.sync(@notes, DAY), what
+      own.each { |name| assert_equal "miko #{what}\n", File.read(File.join(@notes, name)) }
+      git(laptop, 'pull', '-q')
+    end
+    assert_equal "edited\n\ndeleted\n\n", File.read(File.join(laptop, 'chat-2026-01-02.md'))
+  end
+
   def test_sync_leaves_an_unfinished_rebase_alone
     git(@notes, 'checkout', '-q', '--detach')
     before = git(@notes, 'rev-parse', 'HEAD')
