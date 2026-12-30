@@ -30,6 +30,8 @@ puts "Writing notes to folder #{notes_folder}"
 
 owner_id = Integer(ENV.fetch('OWNER_ID'))
 saved_notes = {}
+# Whether each reply to a question named a link, by message
+replies = {}
 messages_count = 0
 pushed = true
 running = true
@@ -45,7 +47,7 @@ Telegram::Bot::Client.run(ENV['API_TOKEN']) do |bot|
   end
 
   commands = { comprar: 'What is left to buy', links: 'Your links in groups, or /links word to search',
-               recap: 'Your last 7 days', gacha: 'Pull a random old note', sort: 'Tell me where your unsorted notes go' }
+               recap: 'Your last 7 days', gacha: 'Pull a random old note', sort: 'Tell me where your unsorted notes go and what they link to' }
   begin
     bot.api.set_my_commands(commands: commands.map { |command, description| { command:, description: } }.to_json)
   rescue Faraday::Error, Telegram::Bot::Exceptions::ResponseError => e
@@ -81,9 +83,28 @@ Telegram::Bot::Client.run(ENV['API_TOKEN']) do |bot|
     end)
   end
 
-  topic_buttons = lambda do |mode, item|
-    topics = Sorter.choices(notes_folder, item).each_with_index.map { |topic, i| [topic, i] }
-    sort_buttons.(mode, item.key, *topics.each_slice(2), [['Leave it', 'leave'], *([%w[Stop stop]] if mode == 'more')])
+  # What a message about a note says now, with its buttons: the next question, or where the note goes.
+  # elsewhere asks for a home even when the note seems to have one. Choices with "link" belong to the link question.
+  status = lambda do |mode, item, elsewhere: false|
+    rules = Sorter.rules(notes_folder)
+    home, *links = rules.placed(item)
+    next ['🗂 Left where it is', sort_buttons.(mode, item.key, [%w[Undo undo]])] if rules.left?(item)
+
+    if links.any?
+      back = rules.linked?(item) ? 'unlink' : 'undo'
+      next ["🗂 #{home}, linked to #{links.join(', ')}", (sort_buttons.(mode, item.key, [['Undo', back]]) if rules.linked?(item) || rules.answered?(item))]
+    end
+
+    stop = mode == 'more' ? [%w[Stop stop]] : []
+    if home && !elsewhere
+      offers = Sorter.partners(notes_folder, item, home).each_with_index.map { |topic, i| [topic, "link#{i}"] }
+      back = rules.answered?(item) ? [%w[Undo linkundo]] : [['Leave it', 'leave'], ['Another topic', 'linkhome']]
+      next ["🗂 It goes to #{home}. What should it link to? You can also reply with a topic", sort_buttons.(mode, item.key, *offers.each_slice(2), back + stop)]
+    end
+
+    offers = home ? Sorter.guesses(notes_folder, item.subject, 6) - [home] : Sorter.choices(notes_folder, item)
+    offers = offers.each_with_index.map { |topic, i| [topic, i] }
+    ['🗂 Where does it go? You can also reply with a topic', sort_buttons.(mode, item.key, *offers.each_slice(2), [['Leave it', 'leave'], *stop])]
   end
 
   ask_next = lambda do |chat_id|
@@ -91,43 +112,45 @@ Telegram::Bot::Client.run(ENV['API_TOKEN']) do |bot|
     next bot.api.send_message(chat_id:, text: 'Everything has a place 🎉') if waiting.empty?
 
     item = waiting.first
-    bot.api.send_message(chat_id:, text: "🗂 #{waiting.size} to go. #{item.day}\n\n#{Fun.shorten(item.subject, 1000)}\n\nWhere does it go? You can also reply with a topic",
-                         reply_markup: topic_buttons.('more', item))
+    line, buttons = status.('more', item)
+    bot.api.send_message(chat_id:, text: "#{waiting.size} to go. #{item.day}\n\n#{Fun.shorten(item.subject, 1000)}\n\n#{line}", reply_markup: buttons)
   end
 
-  settled = /\n\n🗂 [^\n]*\z/
-  # Stores the answer, shows it under the question and carries on when there is more to ask
-  settle = lambda do |question, mode, key, topic|
-    kept = Sorter.answer(notes_folder, key, topic)
-    topic = Sorter.answered(notes_folder, key) unless kept # a double tap shows what was stored
-    known = kept || Sorter.find(notes_folder, key)
-    result = known ? "🗂 #{topic || 'Left where it is'}" : 'That note has changed or has moved already'
-    shown = "#{question.text.sub(settled, '')}\n\n#{result}"
+  status_line = /(?:\A|\n\n)🗂 [^\n]*\z/
+  # Shows in the question what is known after an answer, and carries on when there is more to ask
+  settle = lambda do |question, mode, key, kept, **options|
+    item = Sorter.find(notes_folder, key)
+    line, buttons = item ? status.(mode, item, **options) : ['That note has changed or has moved already']
     begin
-      bot.api.edit_message_text(chat_id: question.chat.id, message_id: question.message_id, text: shown,
-                                **(known ? { reply_markup: sort_buttons.(mode, key, [%w[Undo undo]]) } : {}))
+      bot.api.edit_message_text(chat_id: question.chat.id, message_id: question.message_id,
+                                text: [question.text.sub(status_line, ''), line].reject(&:empty?).join("\n\n"), **(buttons ? { reply_markup: buttons } : {}))
     rescue Telegram::Bot::Exceptions::ResponseError => e
       raise unless e.message.include?('not modified') # a double tap
     end
-    ask_next.(question.chat.id) if kept && mode == 'more'
+    ask_next.(question.chat.id) if kept && mode == 'more' && !(item && Sorter.rules(notes_folder).open?(item))
   end
 
   sort_tap = lambda do |tap, mode, key, choice|
     question = tap.message
     label = question&.reply_markup&.inline_keyboard&.flatten&.find { |button| button.callback_data == tap.data }&.text or next
-    case choice
-    when 'stop' then bot.api.edit_message_reply_markup(chat_id: question.chat.id, message_id: question.message_id)
-    when 'leave' then settle.(question, mode, key, nil)
-    when 'undo'
-      item = Sorter.undo(notes_folder, key)
-      bot.api.edit_message_text(chat_id: question.chat.id, message_id: question.message_id,
-                                text: item ? question.text.sub(settled, '') : "#{question.text}\n\nToo late, it has moved already",
-                                **(item ? { reply_markup: topic_buttons.(mode, item) } : {}))
-    when 'new'
-      Sorter.undo(notes_folder, key)
-      settle.(question, mode, key, label.delete_prefix('➕ '))
-    else settle.(question, mode, key, label)
-    end
+    typed = label.delete_prefix('➕ ')
+    kept = case choice
+           when 'stop' then next bot.api.edit_message_reply_markup(chat_id: question.chat.id, message_id: question.message_id)
+           when 'linkhome' then next settle.(question, mode, key, false, elsewhere: true)
+           when 'leave' then Sorter.answer(notes_folder, key, nil)
+           when 'undo', 'linkundo', 'unlink'
+             Sorter.public_send(choice == 'unlink' ? :unlink : :undo, notes_folder, key)
+             false
+           when 'new'
+             Sorter.undo(notes_folder, key)
+             Sorter.answer(notes_folder, key, typed)
+           when 'linknew'
+             Sorter.unlink(notes_folder, key)
+             Sorter.link(notes_folder, key, typed)
+           when /\Alink/ then Sorter.link(notes_folder, key, label)
+           else Sorter.answer(notes_folder, key, label)
+           end
+    settle.(question, mode, key, kept)
   end
 
   # Every night, once the day's notes are complete. Does nothing until .miko/topics.json exists.
@@ -182,19 +205,28 @@ Telegram::Bot::Client.run(ENV['API_TOKEN']) do |bot|
     id = message.chat.id
     say = ->(text, **options) { Miko.split(text).each { |part| bot.api.send_message(chat_id: id, text: part, **options) } }
 
-    # A reply to "where does it go?" names the topic. Another reply, or editing it, changes the answer.
+    # A reply to a question names the topic or the link. Another reply, or editing it, changes the last answer.
     question = message.reply_to_message
-    asked = question&.reply_markup&.inline_keyboard&.flatten&.first&.callback_data.to_s.match(/\A(sort|more):(\h{10}):/)
-    if asked && message.text && !message.text.start_with?('/') && (topic, exists = Sorter.topic_named(notes_folder, message.text))
-      mode, key = asked.captures
-      if exists
-        Sorter.undo(notes_folder, key)
-        next settle.(question, mode, key, topic)
+    asked = question&.reply_markup&.inline_keyboard.to_a.flatten.filter_map { |button| button.callback_data.to_s.match(/\A(sort|more):(\h{10}):(\w+)\z/)&.captures }
+    if asked.any? && message.text && !message.text.start_with?('/') && (topic, exists = Sorter.topic_named(notes_folder, message.text))
+      mode, key = asked.first
+      # By the time a reply is edited, its question can show the next one
+      linking = asked.any? { |_, _, choice| choice.include?('link') }
+      linking = replies.fetch(message.message_id, linking) if message.edit_date
+      replies[message.message_id] = linking
+      unless exists
+        bot.api.send_message(chat_id: id, text: "You have no note called #{topic}. #{linking ? 'Link it anyway?' : 'Create it?'}", reply_to_message_id: message.message_id,
+                             reply_markup: sort_buttons.(mode, key, [["➕ #{topic}", linking ? 'linknew' : 'new'], %w[No stop]]))
+        next
       end
 
-      bot.api.send_message(chat_id: id, text: "You have no note called #{topic}. Create it?", reply_to_message_id: message.message_id,
-                           reply_markup: sort_buttons.(mode, key, [["➕ #{topic}", 'new'], %w[No stop]]))
-      next
+      item = Sorter.find(notes_folder, key)
+      if linking && item && (home = Sorter.placed(notes_folder, item).first) && Sorter.stem(home) == Sorter.stem(topic)
+        next say.("It goes to #{home} already, so the link has to be another one", reply_to_message_id: message.message_id)
+      end
+
+      Sorter.public_send(linking ? :unlink : :undo, notes_folder, key)
+      next settle.(question, mode, key, Sorter.public_send(linking ? :link : :answer, notes_folder, key, topic))
     end
 
     name = [message.from.first_name, message.from.last_name].compact.join(' ')
@@ -295,8 +327,8 @@ Telegram::Bot::Client.run(ENV['API_TOKEN']) do |bot|
     begin
       # A note that is only links has the shelf already
       if Fun.words(text).any? && File.exist?(File.join(notes_folder, '.miko/topics.json')) && (item = Sorter.waiting(notes_folder, path, text))
-        bot.api.send_message(chat_id: id, text: 'Where does this go? You can also reply with a topic', reply_to_message_id: message.message_id,
-                             reply_markup: topic_buttons.('sort', item))
+        line, buttons = status.('sort', item)
+        bot.api.send_message(chat_id: id, text: line, reply_to_message_id: message.message_id, reply_markup: buttons)
       end
     rescue Sorter::Broken => e
       say.(e.message)

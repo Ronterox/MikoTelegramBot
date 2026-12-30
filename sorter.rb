@@ -11,6 +11,8 @@ module Sorter
   LINK = /\[\[([^\]|#]+)[^\]]*\]\]/
   # Also in Fun.notes, which reads the moved notes back
   ENTRY = Fun::ENTRY
+  # The links above a moved note
+  HEADER = /^> \d{4}-\d\d-\d\d · (\[\[[^\n]*)/
   HEADING = '## Sorted by Miko'
   # Read by coding agents as orders or shown as a front page, so never a place for notes
   INSTRUCTIONS = /\A(CLAUDE|AGENTS|(?i:readme))\z/
@@ -53,8 +55,8 @@ module Sorter
     raise Broken, "I can't read .miko/topics.json, so I'm not sorting: #{e.message[0, 200]}"
   end
 
-  # Where the owner said notes go, and the words that went with it
-  def memory(folder) = { 'answers' => {}, 'learned' => {} }.merge(Fun.load(folder, 'answers').to_h)
+  # Where the owner said notes go, what to link them to, and the words that went with their homes
+  def memory(folder) = { 'answers' => {}, 'links' => {}, 'learned' => {} }.merge(Fun.load(folder, 'answers').to_h)
 
   def id(kind, day, text, copy = 0) = Digest::SHA1.hexdigest([kind, day, text, copy].join("\0"))[0, 10]
 
@@ -120,6 +122,9 @@ module Sorter
     [name, "#{name}s"]
   end
 
+  # The same for names that are one topic to a reader: Game, Games and games
+  def stem(topic) = forms(topic).min_by(&:size).sub(/\A(\p{L}{2,}[^s])s\z/, '\1')
+
   # Decides where a note goes.
   class Rules
     attr_reader :topics
@@ -127,26 +132,34 @@ module Sorter
     def initialize(topics, settings, memory)
       @topics = topics
       @prefixes = settings['prefixes']
-      @answers, @learned = memory.values_at('answers', 'learned')
+      @answers, @links, @learned = memory.values_at('answers', 'links', 'learned')
       @named = topics.reverse.to_h { |topic| [Sorter.fold(topic), topic] }
       quiet = settings['quiet'].map { |name| Sorter.fold(name.to_s) }
       @patterns = topics.reject { |topic| quiet.include?(Sorter.fold(topic)) }.to_h do |topic|
         forms = Sorter.forms(topic)
-        [topic, [forms.min_by(&:size), /(?<![[:word:]])(?:#{forms.map { |form| Regexp.escape(form) }.join('|')})(?![[:word:]])/]]
+        [topic, [Sorter.stem(topic), /(?<![[:word:]])(?:#{forms.map { |form| Regexp.escape(form) }.join('|')})(?![[:word:]])/]]
       end
     end
 
-    # The home first, then the topics to link. Empty when it stays: no topic, left by the owner,
-    # or a chat note with several topics, where the owner picks the home.
+    # The home first, then the topics to link. Empty when it stays, because no note moves without a link.
     def for(item)
-      found = matches(item)
-      if @answers.key?(item.key)
-        home = @answers[item.key]
-        return home ? [home] | found : []
-      end
-      return [taught(Sorter.fold(item.text))].compact if found.empty?
+      found = placed(item)
+      found.size > 1 ? found : []
+    end
 
-      item.kind == :chat && found.size > 1 ? [] : found
+    # What is known so far. Empty without a home: no topic, left by the owner,
+    # or a chat note with several topics, where the owner picks. Only a home when the owner has to pick a link.
+    def placed(item)
+      return [] if left?(item)
+
+      found = matches(item)
+      # A link is kept with the home it was picked for, so the note goes where the owner saw it go
+      agreed, link = @links[item.key]
+      home = @answers[item.key] || agreed
+      return [] if home.nil? && item.kind == :chat && found.size > 1
+
+      home ||= found.first || taught(Sorter.fold(item.text)) or return []
+      ([home, link].compact | found).uniq { |topic| Sorter.stem(topic) }
     end
 
     # Every topic a note mentions: a task's prefix first, then the longest names
@@ -158,7 +171,13 @@ module Sorter
       ([first] + found.sort_by { |topic| [-topic.size, topic] }).compact.uniq
     end
 
-    def asked?(item) = @answers.key?(item.key)
+    def answered?(item) = @answers.key?(item.key)
+
+    def linked?(item) = @links.key?(item.key)
+
+    def left?(item) = @answers.key?(item.key) && @answers[item.key].nil?
+
+    def open?(item) = !left?(item) && self.for(item).empty?
 
     def name(typed) = @named[Sorter.fold(typed)]
 
@@ -208,8 +227,7 @@ module Sorter
   end
 
   def entry(item, others)
-    links = " · #{others.map { |topic| "[[#{topic}]]" }.join(' ')}" if others.any?
-    "> #{item.day}#{links}\n\n".b + item.body + "\n\n^miko-#{item.id}\n".b
+    "> #{item.day} · #{others.map { |topic| "[[#{topic}]]" }.join(' ')}\n\n".b + item.body + "\n\n^miko-#{item.id}\n".b
   end
 
   # Goes after the last entry, or at the end under its own heading. Bytes that were there stay as they were.
@@ -251,20 +269,33 @@ module Sorter
   # What waits for the owner's answer, newest first
   def unsorted(folder)
     rules = rules(folder)
-    items(folder).reject { |item| rules.asked?(item) || rules.for(item).any? }.sort_by.with_index { |item, i| [item.day, i] }.reverse
+    items(folder).select { |item| rules.open?(item) }.sort_by.with_index { |item, i| [item.day, i] }.reverse
   end
 
-  # The note just saved to this file, when the owner has to say where it goes
+  # The note just saved to this file, when the owner has to say where it goes or what to link
   def waiting(folder, path, text)
     item = items(folder).reverse.find { |one| one.path == File.basename(path) && one.text == text.strip } or return
-    rules = rules(folder)
-    item unless rules.asked?(item) || rules.for(item).any?
+    item if rules(folder).open?(item)
   end
 
   # What to offer for a note: the topics it mentions, or else the likeliest ones
   def choices(folder, item)
     found = rules(folder).matches(item)
     found.empty? ? guesses(folder, item.subject) : found.first(12)
+  end
+
+  # What to offer as a link: the topics that share the most notes with its home, then the likeliest ones
+  def partners(folder, item, home, count = 6)
+    home = stem(home)
+    shared = pages(folder).flat_map do |path|
+      title = File.basename(path, '.md')
+      read(folder, path).scan(HEADER).flat_map do |(links)|
+        links = links.scan(LINK).flatten.map(&:strip)
+        stem(title) == home ? links : links.select { |link| stem(link) == home }.map { title }
+      end
+    end.tally
+    near = shared.max_by(count / 2, &:last).map(&:first)
+    (near + guesses(folder, item.subject, count + 1) + topics(folder)).uniq { |topic| stem(topic) }.reject { |topic| stem(topic) == home }.first(count)
   end
 
   # The likeliest topics for a note no rule could place: words learned from answers, then likeness to each page.
@@ -282,7 +313,8 @@ module Sorter
 
   def find(folder, key) = items(folder).find { |item| item.key == key }
 
-  def answered(folder, key) = memory(folder)['answers'][key]
+  # The home and links known so far
+  def placed(folder, item) = rules(folder).placed(item)
 
   # Remembers where a note belongs (nil: leave it) and which words went with it. False when it already has an answer.
   def answer(folder, key, topic)
@@ -296,12 +328,31 @@ module Sorter
     true
   end
 
-  # Takes an answer back, with what it taught. Returns the note, or nil when it has moved already.
-  def undo(folder, key)
-    item = find(folder, key)
-    saved = memory(folder)
-    return unless item && saved['answers'].key?(key)
+  # Remembers what to link a note to. False when it has no home yet, has a link already, or this is its home.
+  def link(folder, key, topic)
+    item = find(folder, key) or return false
+    known = placed(folder, item)
+    return false if known.size != 1 || stem(known.first) == stem(topic)
 
+    saved = memory(folder)
+    saved['links'][key] = [known.first, topic]
+    Fun.store(folder, 'answers', saved)
+    true
+  end
+
+  # Takes the link back. Nothing happens to a note that has moved already.
+  def unlink(folder, key)
+    saved = memory(folder)
+    Fun.store(folder, 'answers', saved) if find(folder, key) && saved['links'].delete(key)
+  end
+
+  # Takes an answer back, with its link and what it taught. Returns the note, or nil when it has moved already.
+  def undo(folder, key)
+    item = find(folder, key) or return
+    saved = memory(folder)
+    return item unless saved['answers'].key?(key)
+
+    saved['links'].delete(key)
     topic = saved['answers'].delete(key)
     vote(saved['learned'], item.subject, topic, -1) if topic
     Fun.store(folder, 'answers', saved)
@@ -322,9 +373,15 @@ module Sorter
   def edited(folder, day, old, new)
     was, now = [old, new].map { |text| id(:chat, day, text.strip) }
     saved = memory(folder)
-    if saved['answers'].key?(was)
-      topic = saved['answers'][now] = saved['answers'].delete(was)
-      [[old, -1], [new, 1]].each { |text, change| vote(saved['learned'], text, topic, change) } if topic
+    known = %w[answers links].select { |name| saved[name].key?(was) }
+    if was != now && known.any?
+      # An identical note of that day keeps its answers
+      twin = !find(folder, was).nil?
+      known.each { |name| saved[name][now] = twin ? saved[name][was] : saved[name].delete(was) }
+      if (topic = saved['answers'][now])
+        vote(saved['learned'], old, topic, -1) unless twin
+        vote(saved['learned'], new, topic, 1)
+      end
       Fun.store(folder, 'answers', saved)
     end
     lines = ("\n\n".b + trim(old) + "\n\n^miko-#{was}".b).split(/\r?\n/n, -1)
@@ -337,7 +394,7 @@ module Sorter
 
   # [name, whether it exists], whatever the accents or capitals. Nil when it can't be the name of a note.
   def topic_named(folder, typed)
-    typed = typed.strip
+    typed = typed.strip.sub(/\A\[\[([^\]|#]*)[^\]]*\]\]\z/, '\1').strip
     return if typed.size < 2 || typed.size > 60 || typed.match?(BAD_NAME)
 
     home = homes(folder)[fold(typed)]
