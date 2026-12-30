@@ -8,7 +8,8 @@ module Miko
   MODELS_DIR = ENV.fetch('ASR_MODELS', '/opt/tinyasr')
   LANGUAGES = ENV.fetch('ASR_LANGS', 'en,es')
   MESSAGE_LIMIT = 4000
-  OWN_FILES = %r{\A(\.miko/.+\.json|Miko Links\.md)\z}
+  # topics.json is the owner's to edit, so it is not one of them
+  OWN_FILES = %r{\A(\.miko/(?!topics\.json).+\.json|Miko Links\.md)\z}
   ATTRIBUTES = File.join(__dir__, 'notes.gitattributes')
 
   module_function
@@ -90,6 +91,31 @@ module Miko
       end
     end
     system('git', 'push', '--quiet', chdir: folder)
+  end
+
+  # Runs the block on up-to-date notes. It returns its result and the paths it changed, which become a commit of their own.
+  # When that can't be pushed only this commit is taken back, and the next run does it again.
+  # Returns the block's result, or nil when nothing was kept.
+  def sync_change(folder, message)
+    return unless sync(folder)
+
+    result, paths = yield
+    return result if paths.empty?
+
+    git = ->(*args) { system({ 'GIT_LITERAL_PATHSPECS' => '1' }, 'git', *args, chdir: folder, out: File::NULL) }
+    git.('add', '-A', '--', *paths) && git.('commit', '--quiet', '-m', message, '--', *paths) or
+      raise 'the notes were sorted but not committed, the next sync will do that'
+    return result if sync(folder)
+
+    # Looked up only now, because taking in remote changes gives the commit a new name
+    ours = capture('git', 'log', '--format=%H', '--fixed-strings', "--grep=#{message}", '@{upstream}..HEAD', chdir: folder).split
+    ours.each do |commit|
+      next if git.('rebase', '--quiet', '--onto', "#{commit}^", commit)
+
+      git.('rebase', '--abort')
+      raise "commit #{commit[0, 7]} could not be pushed or taken back"
+    end
+    nil
   end
 
   # Finishes a rebase that only stopped at files Miko writes by itself: its version wins.

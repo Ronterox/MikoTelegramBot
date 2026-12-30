@@ -2,6 +2,7 @@
 require 'telegram/bot'
 require_relative 'fun'
 require_relative 'miko'
+require_relative 'sorter'
 
 $stdout.sync = true
 
@@ -32,6 +33,8 @@ saved_notes = {}
 messages_count = 0
 pushed = true
 running = true
+# Messages and the nightly sorting both write to the notes, so they take turns
+busy = Mutex.new
 
 Telegram::Bot::Client.run(ENV['API_TOKEN']) do |bot|
   puts 'Bot started!'
@@ -42,7 +45,7 @@ Telegram::Bot::Client.run(ENV['API_TOKEN']) do |bot|
   end
 
   commands = { comprar: 'What is left to buy', links: 'Your links in groups, or /links word to search',
-               recap: 'Your last 7 days', gacha: 'Pull a random old note' }
+               recap: 'Your last 7 days', gacha: 'Pull a random old note', sort: 'Tell me where your unsorted notes go' }
   begin
     bot.api.set_my_commands(commands: commands.map { |command, description| { command:, description: } }.to_json)
   rescue Faraday::Error, Telegram::Bot::Exceptions::ResponseError => e
@@ -62,16 +65,107 @@ Telegram::Bot::Client.run(ENV['API_TOKEN']) do |bot|
       now = Time.now
       next unless now.sunday? && now.hour >= 20 && Fun.load(notes_folder, 'recap') != [now.to_date.to_s]
 
-      bot.api.send_message(chat_id: owner_id, text: Fun.recap(Fun.notes(notes_folder)))
-      Fun.store(notes_folder, 'recap', [now.to_date.to_s])
+      busy.synchronize do
+        bot.api.send_message(chat_id: owner_id, text: Fun.recap(Fun.notes(notes_folder)))
+        Fun.store(notes_folder, 'recap', [now.to_date.to_s])
+      end
     rescue StandardError => e
       puts "Recap error: #{Miko.redact(e.message)}"
     end
   end
 
+  # "more" goes on to the next waiting note after each answer, "sort" is a single question.
+  sort_buttons = lambda do |mode, key, *rows|
+    Telegram::Bot::Types::InlineKeyboardMarkup.new(inline_keyboard: rows.map do |row|
+      row.map { |text, choice| Telegram::Bot::Types::InlineKeyboardButton.new(text:, callback_data: "#{mode}:#{key}:#{choice}") }
+    end)
+  end
+
+  topic_buttons = lambda do |mode, item|
+    topics = Sorter.choices(notes_folder, item).each_with_index.map { |topic, i| [topic, i] }
+    sort_buttons.(mode, item.key, *topics.each_slice(2), [['Leave it', 'leave'], *([%w[Stop stop]] if mode == 'more')])
+  end
+
+  ask_next = lambda do |chat_id|
+    waiting = Sorter.unsorted(notes_folder)
+    next bot.api.send_message(chat_id:, text: 'Everything has a place 🎉') if waiting.empty?
+
+    item = waiting.first
+    bot.api.send_message(chat_id:, text: "🗂 #{waiting.size} to go. #{item.day}\n\n#{Fun.shorten(item.subject, 1000)}\n\nWhere does it go? You can also reply with a topic",
+                         reply_markup: topic_buttons.('more', item))
+  end
+
+  settled = /\n\n🗂 [^\n]*\z/
+  # Stores the answer, shows it under the question and carries on when there is more to ask
+  settle = lambda do |question, mode, key, topic|
+    kept = Sorter.answer(notes_folder, key, topic)
+    topic = Sorter.answered(notes_folder, key) unless kept # a double tap shows what was stored
+    known = kept || Sorter.find(notes_folder, key)
+    result = known ? "🗂 #{topic || 'Left where it is'}" : 'That note has changed or has moved already'
+    shown = "#{question.text.sub(settled, '')}\n\n#{result}"
+    begin
+      bot.api.edit_message_text(chat_id: question.chat.id, message_id: question.message_id, text: shown,
+                                **(known ? { reply_markup: sort_buttons.(mode, key, [%w[Undo undo]]) } : {}))
+    rescue Telegram::Bot::Exceptions::ResponseError => e
+      raise unless e.message.include?('not modified') # a double tap
+    end
+    ask_next.(question.chat.id) if kept && mode == 'more'
+  end
+
+  sort_tap = lambda do |tap, mode, key, choice|
+    question = tap.message
+    label = question&.reply_markup&.inline_keyboard&.flatten&.find { |button| button.callback_data == tap.data }&.text or next
+    case choice
+    when 'stop' then bot.api.edit_message_reply_markup(chat_id: question.chat.id, message_id: question.message_id)
+    when 'leave' then settle.(question, mode, key, nil)
+    when 'undo'
+      item = Sorter.undo(notes_folder, key)
+      bot.api.edit_message_text(chat_id: question.chat.id, message_id: question.message_id,
+                                text: item ? question.text.sub(settled, '') : "#{question.text}\n\nToo late, it has moved already",
+                                **(item ? { reply_markup: topic_buttons.(mode, item) } : {}))
+    when 'new'
+      Sorter.undo(notes_folder, key)
+      settle.(question, mode, key, label.delete_prefix('➕ '))
+    else settle.(question, mode, key, label)
+    end
+  end
+
+  # Every night, once the day's notes are complete. Does nothing until .miko/topics.json exists.
+  Thread.new do
+    tried = nil
+    loop do
+      sleep 60
+      now = Time.now
+      next if now.hour < 4 || tried == now.to_date
+
+      tried = now.to_date
+      next if !File.exist?(File.join(notes_folder, '.miko/topics.json')) || Fun.load(notes_folder, 'sorted') == [now.to_date.to_s]
+
+      busy.synchronize do
+        Fun.store(notes_folder, 'sorted', [now.to_date.to_s])
+        moved = Miko.sync_change(notes_folder, "Miko sorted the notes of #{now.to_date}") { Sorter.run(notes_folder) }
+        moved ? puts("Sorted #{moved.size} notes") : raise('GitHub is out of reach, so everything stays as it was until tomorrow')
+      end
+    rescue StandardError => e
+      puts "Sorting error: #{Miko.redact(e.message)}"
+      begin
+        bot.api.send_message(chat_id: owner_id, text: "I couldn't sort your notes tonight: #{Miko.redact(e.message)[0, 500]}")
+      rescue StandardError => failure
+        puts "Could not say so either: #{Miko.redact(failure.message)}"
+      end
+    end
+  end
+
   handle = lambda do |message|
     if message.is_a?(Telegram::Bot::Types::CallbackQuery)
-      next unless message.from.id == owner_id && (id = message.data.to_s[/\Abuy:(\d+)\z/, 1])
+      next unless message.from.id == owner_id
+
+      if (choice = message.data.to_s.match(/\A(sort|more):(\h{10}):(\w+)\z/))
+        sort_tap.(message, *choice.captures)
+        bot.api.answer_callback_query(callback_query_id: message.id)
+        next
+      end
+      next unless (id = message.data.to_s[/\Abuy:(\d+)\z/, 1])
 
       list = Fun.tick(notes_folder, id.to_i)
       shown = message.message.reply_markup.inline_keyboard.flatten.map { |button| button.callback_data[/\d+/].to_i }
@@ -87,6 +181,21 @@ Telegram::Bot::Client.run(ENV['API_TOKEN']) do |bot|
 
     id = message.chat.id
     say = ->(text, **options) { Miko.split(text).each { |part| bot.api.send_message(chat_id: id, text: part, **options) } }
+
+    # A reply to "where does it go?" names the topic. Another reply, or editing it, changes the answer.
+    question = message.reply_to_message
+    asked = question&.reply_markup&.inline_keyboard&.flatten&.first&.callback_data.to_s.match(/\A(sort|more):(\h{10}):/)
+    if asked && message.text && !message.text.start_with?('/') && (topic, exists = Sorter.topic_named(notes_folder, message.text))
+      mode, key = asked.captures
+      if exists
+        Sorter.undo(notes_folder, key)
+        next settle.(question, mode, key, topic)
+      end
+
+      bot.api.send_message(chat_id: id, text: "You have no note called #{topic}. Create it?", reply_to_message_id: message.message_id,
+                           reply_markup: sort_buttons.(mode, key, [["➕ #{topic}", 'new'], %w[No stop]]))
+      next
+    end
 
     name = [message.from.first_name, message.from.last_name].compact.join(' ')
     text = message.text
@@ -114,10 +223,14 @@ Telegram::Bot::Client.run(ENV['API_TOKEN']) do |bot|
       answer = text ? 'I kept the caption, but I can only keep text and audio' : 'I can only keep text and audio for now'
     end
 
-    user_message = "> #{name}:\n#{text}"
+    header = "> #{name}:"
+    # A line that starts notes would, inside this one, look like the start of another
+    starts = Fun.headers(notes_folder).keys.map { |line| Fun.readable(line) } | [header]
+    text = text&.gsub(/^(?=(?:#{Regexp.union(starts).source})$)/, ' ')
+    user_message = "#{header}\n#{text}"
     puts user_message
 
-    if (command = message.text&.match(%r{\A/(comprar|links|recap|gacha)(?:@\w+)?(?:\s+(.*))?\z}m))
+    if (command = message.text&.match(%r{\A/(comprar|links|recap|gacha|sort)(?:@\w+)?(?:\s+(.*))?\z}m))
       case command[1]
       when 'comprar'
         Fun.add_shopping(notes_folder, command[2].to_s.lines.map(&:strip).reject(&:empty?).flat_map { |line| Fun.items(line) })
@@ -125,6 +238,7 @@ Telegram::Bot::Client.run(ENV['API_TOKEN']) do |bot|
         next say.('Nothing to buy 🎉') if left.empty?
 
         bot.api.send_message(chat_id: id, text: "🛒 #{left.size} left, tap what you got", reply_markup: shopping_buttons.(left))
+      when 'sort' then ask_next.(id)
       when 'links' then say.(Fun.links_reply(notes_folder, command[2].to_s.strip))
       when 'recap' then say.(Fun.recap(Fun.notes(notes_folder)))
       when 'gacha' then say.(Fun.gacha(Fun.notes(notes_folder)) || 'No notes to pull yet')
@@ -142,10 +256,21 @@ Telegram::Bot::Client.run(ENV['API_TOKEN']) do |bot|
 
     if text
       path, old = saved_notes[message.message_id]
-      unless message.edit_date && path && Miko.replace_note(path, old, user_message)
-        path = Miko.save_note(notes_folder, user_message)
+      replaced = message.edit_date && path && Miko.replace_note(path, old, user_message)
+      if message.edit_date && path
+        begin
+          moved = Sorter.edited(notes_folder, Date.parse(path[/chat-(.{10})/, 1]), old.sub(/\A.*\n/, ''), text)
+        rescue StandardError => e # saved as a new note below
+          puts "Could not edit a sorted note: #{Miko.redact(e.message)}"
+        end
       end
+      path = Miko.save_note(notes_folder, user_message) unless replaced || moved
       saved_notes[message.message_id] = [path, user_message, spoken]
+      begin
+        Fun.remember_senders(notes_folder, [header])
+      rescue StandardError => e # the note is what matters
+        puts "Could not remember the sender: #{Miko.redact(e.message)}"
+      end
     end
 
     say.(answer, reply_to_message_id: message.message_id) if answer
@@ -167,6 +292,18 @@ Telegram::Bot::Client.run(ENV['API_TOKEN']) do |bot|
       end
     end
 
+    begin
+      # A note that is only links has the shelf already
+      if Fun.words(text).any? && File.exist?(File.join(notes_folder, '.miko/topics.json')) && (item = Sorter.waiting(notes_folder, path, text))
+        bot.api.send_message(chat_id: id, text: 'Where does this go? You can also reply with a topic', reply_to_message_id: message.message_id,
+                             reply_markup: topic_buttons.('sort', item))
+      end
+    rescue Sorter::Broken => e
+      say.(e.message)
+    rescue StandardError => e
+      puts "Could not ask where a note goes: #{Miko.redact(e.message)}"
+    end
+
     messages_count += 1
     next unless messages_count % 3 == 1
 
@@ -174,6 +311,9 @@ Telegram::Bot::Client.run(ENV['API_TOKEN']) do |bot|
     pushed = Miko.sync(notes_folder)
     say.(Fun.mood(text, history))
     say.("Your notes are saved here, but I can't push them to GitHub. Check my logs?") if was_pushed && !pushed
+  rescue Sorter::Broken => e
+    puts e.message
+    bot.api.send_message(chat_id: owner_id, text: e.message)
   rescue Telegram::Bot::Exceptions::ResponseError => e
     puts "Telegram API error: #{Miko.redact(e.message)}"
   rescue StandardError => e
@@ -183,7 +323,7 @@ Telegram::Bot::Client.run(ENV['API_TOKEN']) do |bot|
   # Same client on every retry: it remembers which messages were already handled.
   while running
     begin
-      bot.listen(&handle)
+      bot.listen { |message| busy.synchronize { handle.(message) } }
     rescue Faraday::Error, Telegram::Bot::Exceptions::ResponseError => e
       puts "Connection problem, retrying in 10s: #{e.class}"
       sleep 10

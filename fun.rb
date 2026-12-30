@@ -38,13 +38,54 @@ module Fun
 
   Note = Struct.new(:day, :text)
 
+  # A note the sorter moved: its day, links to other topics, the text and an id
+  ENTRY = /^> (\d{4}-\d\d-\d\d)(?: [^\n]*\[\[[^\n]*)?\r?\n\r?\n(.*?)\r?\n\r?\n\^miko-\h{10}\r?$/m
+
   module_function
 
-  def notes(folder)
-    Dir[File.join(folder, 'chat-*.md')].sort.flat_map do |path|
-      day = path[/\d{4}-\d\d-\d\d/] or next []
-      File.read(path, encoding: 'UTF-8').scrub.split(/^> .*:\n/).map(&:strip).reject(&:empty?).map { |text| Note.new(Date.parse(day), text) }
+  CHATS = 'chat-????-??-??.md'
+
+  # The lines that start a note: the first of each chat file and every name Miko saved under.
+  # A quoted "> Someone:" inside a note isn't taken for one.
+  def headers(folder)
+    first = Dir[File.join(folder, CHATS)].filter_map { |path| File.open(path, 'rb', &:gets)&.chomp }.grep(/\A> .*:\z/n)
+    (first + senders(folder).map(&:b)).to_h { |line| [line, true] }
+  end
+
+  # An unreadable list only means that names are learned again
+  def senders(folder)
+    Array(load(folder, 'senders')).grep(String)
+  rescue JSON::ParserError
+    []
+  end
+
+  def remember_senders(folder, headers)
+    known = senders(folder)
+    fresh = headers.map { |line| readable(line) } - known
+    store(folder, 'senders', known + fresh) if fresh.any?
+  end
+
+  # The notes of a chat file as [raw bytes, bytes of the text], in order
+  def blocks(path, headers)
+    File.binread(path).lines.slice_before { |line| headers[line.chomp] }.map do |lines|
+      [lines.join, headers[lines.first.chomp] ? lines.drop(1).join : ''.b]
     end
+  end
+
+  def readable(bytes) = bytes.dup.force_encoding('UTF-8').scrub
+
+  # Chat notes, both the ones still in a chat file and the ones the sorter moved. Moved tasks have a ║ and are left out.
+  def notes(folder)
+    headers = headers(folder)
+    waiting = Dir[File.join(folder, CHATS)].sort.flat_map do |path|
+      day = path[/\d{4}-\d\d-\d\d/] or next []
+      blocks(path, headers).map { |_, text| readable(text).strip }.reject(&:empty?).map { |text| Note.new(Date.parse(day), text) }
+    end
+    moved = Dir[File.join(folder, '**/*.md')].flat_map do |path|
+      File.read(path, encoding: 'UTF-8').scrub.scan(ENTRY).reject { |_, text| text.match?(/\A[\d\/]{8} [\d:]{8} ║/) }
+          .map { |day, text| Note.new(Date.parse(day), text) }
+    end
+    (moved + waiting).sort_by.with_index { |note, i| [note.day, i] }
   end
 
   def words(text)
