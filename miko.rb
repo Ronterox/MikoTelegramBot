@@ -1,0 +1,99 @@
+require 'net/http'
+require 'open3'
+require 'shellwords'
+require 'tempfile'
+
+# What Miko does with a message, apart from talking to Telegram.
+module Miko
+  MODELS_DIR = ENV.fetch('ASR_MODELS', '/opt/tinyasr')
+  LANGUAGES = ENV.fetch('ASR_LANGS', 'en,es')
+  MESSAGE_LIMIT = 4000
+  ATTRIBUTES = File.join(__dir__, 'notes.gitattributes')
+
+  module_function
+
+  # Telegram only gives bots the audio, so the text is made here.
+  def transcribe(audio)
+    Tempfile.create('miko', binmode: true) do |file|
+      file.write(audio)
+      file.flush
+      decode = ['ffmpeg', '-loglevel', 'error', '-i', file.path, '-ac', '1', '-ar', '16000', '-f', 'f32le', '-']
+      pcm = capture(*decode)
+      capture('miko-transcribe', MODELS_DIR, LANGUAGES, stdin_data: pcm).force_encoding('UTF-8').strip
+    end
+  end
+
+  def download(token, file_path)
+    response = Net::HTTP.get_response(URI("https://api.telegram.org/file/bot#{token}/#{file_path}"))
+    raise "could not download the audio (HTTP #{response.code})" unless response.is_a?(Net::HTTPSuccess)
+
+    response.body
+  end
+
+  def capture(*command, **options)
+    out, err, status = Open3.capture3(*command, binmode: true, **options)
+    raise "#{command.first} failed: #{err.strip}" unless status.success?
+
+    out
+  end
+
+  # The command name is fixed and passed as a pair, so Ruby never hands the text to a shell.
+  def anx(text)
+    rest = text.sub(/\Aanx/i, '')
+    args = begin
+      Shellwords.split(rest)
+    rescue ArgumentError # a lone quote, as in "don't"
+      rest.split
+    end
+    out, = Open3.capture2e(%w[anx anx], *args)
+    out.strip.empty? ? 'anx had nothing to say' : out
+  rescue Errno::ENOENT
+    'anx is not installed where I live'
+  end
+
+  # Returns the file the note went to.
+  def save_note(folder, note, now = Time.now)
+    path = File.join(folder, "chat-#{now.strftime('%Y-%m-%d')}.md")
+    File.write(path, "#{note}\n\n", mode: 'a')
+    path
+  end
+
+  # False when the old note is no longer there to be replaced.
+  def replace_note(path, old, new)
+    content = File.read(path)
+    at = content.rindex("#{old}\n\n")
+    return false unless at
+
+    content[at, old.length] = new
+    File.write(path, content)
+    true
+  rescue Errno::ENOENT
+    false
+  end
+
+  # Commits, takes in remote changes and pushes. True when the notes reached the remote.
+  # Committing first means a failed rebase can always be undone without touching a note.
+  def sync(folder, now = Time.now)
+    # Off its branch (someone is mid-rebase): a commit here could get lost
+    return false unless system('git', 'symbolic-ref', '--quiet', 'HEAD', chdir: folder, out: File::NULL)
+
+    message = "Miko Notes Updated at #{now.strftime('%Y-%m-%d %H:%M:%S')}"
+    _, committed = Open3.capture2('git-magic', '-a', '-m', message, stdin_data: "\n", chdir: folder)
+    return false unless committed.success?
+
+    # Both sides only add lines to a day's chat, so on overlap git keeps both.
+    unless system('git', '-c', "core.attributesFile=#{ATTRIBUTES}", 'pull', '--rebase', '--quiet', chdir: folder)
+      system('git', 'rebase', '--abort', chdir: folder, err: File::NULL)
+      return false
+    end
+    system('git', 'push', '--quiet', chdir: folder)
+  end
+
+  def redact(text)
+    text.to_s.gsub(/\d{6,}:[\w-]{20,}/, '<token>')
+  end
+
+  def split(text)
+    text.scan(/.{1,#{MESSAGE_LIMIT}}/mo)
+  end
+end

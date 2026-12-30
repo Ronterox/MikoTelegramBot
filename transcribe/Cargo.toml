@@ -1,0 +1,11 @@
+[package]
+name = "miko-transcribe"
+version = "0.1.0"
+edition = "2024"
+
+# The Dockerfile checks tinyasr out here, at a pinned commit.
+[dependencies]
+tinyasr = { path = "../tinyasr" }
+
+[profile.release]
+lto = "thin"
